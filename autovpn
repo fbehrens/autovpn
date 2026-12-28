@@ -5,7 +5,13 @@
 # ///
 """autovpn - On Demand AWS OpenVPN Endpoint Deployment Tool.
 
-Examples:
+Everyday use:
+  autovpn up -r eu-north-1             EC2 endpoint + torrent stack (-r is remembered)
+  autovpn up --no-vpn                  same stack via your HOME IP, no AWS
+  autovpn status                       mode, exit IP, endpoints, cost, URLs
+  autovpn down                         stop the stack, terminate endpoints in all regions
+
+Endpoint only (autovpn -C --help for all options):
   autovpn -C -r us-east-1              create endpoint (keypair auto-generated)
   autovpn -S -r us-east-1              list running endpoints
   autovpn -T -r us-east-1 -z i-0abc    terminate endpoint
@@ -15,17 +21,28 @@ Examples:
 """
 
 import argparse
+import json
 import os
 import subprocess
 import sys
 import time
+import webbrowser
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from pathlib import Path
 
 import boto3
-from botocore.exceptions import ClientError
+from botocore.exceptions import BotoCoreError, ClientError, NoCredentialsError, ProfileNotFound
 
 ROOT = Path(__file__).resolve().parent
 INSTALL_SCRIPT = ROOT / "scripts" / "openvpn-autoinstall.sh"
+DOCKER_CONFIG = ROOT / "custom" / "default.ovpn"   # read by gluetun
+ENDPOINTS = ROOT / "endpoints"                     # <instance-id>.ovpn, lets `up` reuse an endpoint
+STATE_FILE = ROOT / ".state.json"                  # last region and mode, only used as defaults
+URLS = {"Prowlarr (search)": "http://localhost:9696", "qBittorrent": "http://localhost:8080"}
+IP_SERVICES = ("https://checkip.amazonaws.com", "https://ifconfig.me/ip")
+HOURLY_USD = {"t4g.micro": 0.0084}   # us-east-1 on-demand; other regions differ slightly
+IPV4_HOURLY_USD = 0.005
 TAG = "auto_vpn"
 GROUP_NAME = "vpn_2"
 UBUNTU_AMI_NAME = "ubuntu/images/hvm-ssd-gp3/ubuntu-noble-24.04-{arch}-server-*"
@@ -57,7 +74,7 @@ def confirm(args, prompt):
 
 
 def key_path(keyname):
-    return Path.cwd() / f"{keyname}.pem"
+    return ROOT / f"{keyname}.pem"
 
 
 def generate_key(ec2, keyname):
@@ -116,7 +133,67 @@ def wait_for_ssh(ssh):
     die("Instance did not become reachable via ssh.")
 
 
-def create(args, session, ec2):
+def ssh_command(pem, user, ip):
+    return ["ssh", *SSH_OPTS, "-i", str(pem), f"{user}@{ip}"]
+
+
+def fetch_config(ssh):
+    r = subprocess.run([*ssh, "sudo cat /root/aws_vpn.ovpn"], capture_output=True)
+    return r.stdout if r.returncode == 0 and r.stdout else None
+
+
+def endpoint_file(instance_id):
+    return ENDPOINTS / f"{instance_id}.ovpn"
+
+
+def save_endpoint_config(instance_id, config):
+    ENDPOINTS.mkdir(exist_ok=True)
+    path = endpoint_file(instance_id)
+    path.touch(mode=0o600)
+    path.write_bytes(config)
+
+
+def install_openvpn(args, instance, pem):
+    """Wait for the instance, install OpenVPN and return the client config."""
+    instance.wait_until_running()
+    instance.reload()
+    ip = instance.public_ip_address
+    say(f"Instance {instance.id} running at {ip}")
+
+    ssh = ssh_command(pem, args.user, ip)
+    wait_for_ssh(ssh)
+
+    say(f"Setting up OpenVPN on {ip}...", RESET)
+    env = f"PORT={args.port} DNS='{args.dns}' DUPLICATE_CN={int(args.multi)}"
+    with INSTALL_SCRIPT.open("rb") as script:
+        r = subprocess.run([*ssh, f"sudo {env} bash -s"], stdin=script, capture_output=True, text=True)
+    if r.returncode != 0:
+        print(r.stdout[-3000:], r.stderr[-3000:])
+        die(f"OpenVPN install failed. Debug with: ssh -i {pem} {args.user}@{ip}")
+    config = fetch_config(ssh)
+    if not config:
+        die("Could not read the OpenVPN config from the instance.")
+    return config
+
+
+def offer_cleanup(args, instance):
+    """Setup failed: don't leave a billing instance behind unnoticed. Default is to terminate."""
+    say(f"Setup failed, but {instance.id} in {args.region} is running and costs money.", YELLOW)
+    try:
+        answer = "" if args.yes else input(f"{YELLOW}Terminate it? [Y/n] {RESET}").strip().lower()
+    except EOFError:
+        answer = ""
+    except KeyboardInterrupt:
+        answer = "n"
+    if answer in ("", "y", "yes"):
+        instance.terminate()
+        say(f"{instance.id} terminated.")
+    else:
+        say(f"{instance.id} is still running. Terminate it later with: autovpn down", RED)
+
+
+def create_endpoint(args, session, ec2):
+    """Launch an instance with OpenVPN. Returns (instance id, public ip, client config)."""
     keyname = args.keyname or f"{args.region}_vpnkey"
     pem = key_path(keyname)
     if not pem.exists():
@@ -135,29 +212,23 @@ def create(args, session, ec2):
         MetadataOptions={"HttpTokens": "required"},
         TagSpecifications=[{"ResourceType": "instance", "Tags": [{"Key": "Name", "Value": TAG}, {"Key": TAG, "Value": ""}]}],
     )[0]
-    instance.wait_until_running()
-    instance.reload()
-    ip = instance.public_ip_address
-    say(f"Instance {instance.id} running at {ip}")
+    try:
+        config = install_openvpn(args, instance, pem)
+        save_endpoint_config(instance.id, config)
+    except BaseException:   # includes die() and Ctrl-C
+        offer_cleanup(args, instance)
+        raise
+    return instance.id, instance.public_ip_address, config
 
-    ssh = ["ssh", *SSH_OPTS, "-i", str(pem), f"{args.user}@{ip}"]
-    wait_for_ssh(ssh)
 
-    say(f"Setting up OpenVPN on {ip}...", RESET)
-    env = f"PORT={args.port} DNS='{args.dns}' DUPLICATE_CN={int(args.multi)}"
-    with INSTALL_SCRIPT.open("rb") as script:
-        r = subprocess.run([*ssh, f"sudo {env} bash -s"], stdin=script, capture_output=True, text=True)
-    if r.returncode != 0:
-        print(r.stdout[-3000:], r.stderr[-3000:])
-        die(f"OpenVPN install failed. Debug with: ssh -i {pem.name} {args.user}@{ip}")
-
+def create(args, session, ec2):
+    _, _, config = create_endpoint(args, session, ec2)
     out = Path.cwd() / f"{args.region}_aws_vpn.ovpn"
-    config = subprocess.run([*ssh, "sudo cat /root/aws_vpn.ovpn"], capture_output=True, check=True).stdout
     out.write_bytes(config)
-    docker_config = ROOT / "custom" / "default.ovpn"
-    docker_config.parent.mkdir(exist_ok=True)
-    docker_config.write_bytes(config)
-    say(f"OpenVPN config written to {out} and {docker_config}")
+    DOCKER_CONFIG.parent.mkdir(exist_ok=True)
+    DOCKER_CONFIG.write_bytes(config)
+    save_state(region=args.region)
+    say(f"OpenVPN config written to {out} and {DOCKER_CONFIG}")
 
 
 def running_instances(ec2):
@@ -176,13 +247,19 @@ def status(args, ec2):
         print(f"{i['InstanceId']}\t{i['InstanceType']}\t{i.get('PublicIpAddress', '-')}\t{i['LaunchTime']:%Y-%m-%d %H:%M}")
 
 
+def terminate_ids(ec2, ids):
+    ec2.terminate_instances(InstanceIds=ids)
+    for instance_id in ids:
+        endpoint_file(instance_id).unlink(missing_ok=True)
+
+
 def terminate(args, ec2):
     ids = [i["InstanceId"] for i in running_instances(ec2)] if args.instance_id == "all" else [args.instance_id]
     if not ids:
         return say(f"No instances running in {args.region}")
     say(f"WARNING: {', '.join(ids)} in {args.region} will be terminated.", YELLOW)
     if confirm(args, "Continue?"):
-        ec2.terminate_instances(InstanceIds=ids)
+        terminate_ids(ec2, ids)
         say(f"{', '.join(ids)} terminated.")
 
 
@@ -193,7 +270,326 @@ def delete_key(args, ec2):
         say(f"{args.keyname} deleted. Remove {args.keyname}.pem yourself if no longer needed.")
 
 
+# --- up / down / status -------------------------------------------------------
+
+def load_state():
+    try:
+        state = json.loads(STATE_FILE.read_text())
+    except (OSError, ValueError):
+        return {}
+    return state if isinstance(state, dict) else {}
+
+
+def save_state(**changes):
+    STATE_FILE.write_text(json.dumps(load_state() | changes) + "\n")
+
+
+def new_session(region=None):
+    return boto3.Session(region_name=region, profile_name=os.environ.get("AWS_PROFILE"))
+
+
+def find_endpoints(session):
+    """Running endpoints in all enabled regions: ([(region, instance)], {region: error})."""
+    home = session.region_name or "us-east-1"
+    regions = [r["RegionName"] for r in session.client("ec2", region_name=home).describe_regions()["Regions"]]
+    clients = {r: session.client("ec2", region_name=r) for r in regions}   # creating clients isn't thread-safe
+
+    def query(region):
+        try:
+            return region, running_instances(clients[region]), None
+        except (BotoCoreError, ClientError) as e:
+            return region, [], e
+
+    found, errors = [], {}
+    with ThreadPoolExecutor(16) as pool:
+        for region, instances, error in pool.map(query, regions):
+            found += [(region, i) for i in instances]
+            if error:
+                errors[region] = error
+    return found, errors
+
+
+def compose(*args, vpn=True, profiles=(), **kwargs):
+    files = ["docker-compose.yml"] if vpn else ["docker-compose.yml", "novpn.yml"]
+    cmd = ["docker", "compose", "--project-directory", str(ROOT)]
+    for f in files:   # explicit -f also overrides COMPOSE_FILE from .env
+        cmd += ["-f", str(ROOT / f)]
+    for p in profiles:
+        cmd += ["--profile", p]
+    return subprocess.run([*cmd, *args], **kwargs)
+
+
+def docker_running():
+    try:
+        return subprocess.run(["docker", "info"], capture_output=True).returncode == 0
+    except FileNotFoundError:
+        return False
+
+
+def stack_info():
+    """(mode, running, start timestamp) of the gluetun container, mode is None without one."""
+    ids = compose("ps", "-a", "-q", "gluetun", capture_output=True, text=True).stdout.split()
+    if not ids:
+        return None, False, 0
+    r = subprocess.run(["docker", "inspect", ids[0]], capture_output=True, text=True)
+    if r.returncode != 0:
+        return None, False, 0
+    info = json.loads(r.stdout)[0]
+    mode = "vpn" if "gluetun" in info["Config"]["Image"] else "home"
+    started = datetime.fromisoformat(info["State"]["StartedAt"]).timestamp()
+    return mode, info["State"]["Running"], started
+
+
+def exit_ip(attempts=1):
+    """Public IP as seen from inside the qBittorrent container, None if it can't be determined."""
+    for attempt in range(attempts):
+        if attempt:
+            time.sleep(3)
+        for url in IP_SERVICES:
+            r = compose("exec", "-T", "qbittorrent", "curl", "-4fsS", "--max-time", "10", url,
+                        capture_output=True, text=True)
+            if r.returncode == 0 and r.stdout.strip():
+                return r.stdout.strip()
+    return None
+
+
+def check_docker():
+    if not docker_running():
+        die("Docker is not running. Start it with: open -a OrbStack")
+    r = compose("config", "--format", "json", capture_output=True, text=True)
+    if r.returncode != 0:
+        die(f"docker compose config is invalid:\n{r.stderr}")
+    volumes = json.loads(r.stdout)["services"]["qbittorrent"]["volumes"]
+    source = Path(next(v["source"] for v in volumes if v["target"] == "/downloads"))
+    if source.parts[:2] == ("/", "Volumes") and len(source.parts) > 2:
+        drive = Path(*source.parts[:3])
+        if not drive.is_symlink() and not drive.is_mount():
+            die(f"Drive {drive} is not mounted.\n"
+                "Mount it, or use another folder: DOWNLOAD_DIR=~/Movies/qbittorrent ./autovpn up")
+
+
+def check_aws(session):
+    try:
+        session.client("sts", region_name=session.region_name or "us-east-1").get_caller_identity()
+    except (BotoCoreError, ClientError) as e:
+        die(f"AWS credentials don't work: {e}\n"
+            "Check ~/.aws/credentials, or run without EC2 via your home IP: autovpn up --no-vpn")
+
+
+def warn_other_endpoints(endpoints):
+    for region, i in endpoints:
+        say(f"Note: {i['InstanceId']} in {region} is also running and costs money "
+            "(autovpn down terminates all endpoints).", YELLOW)
+
+
+def reusable_config(args, instance):
+    """Client config of a running endpoint: the local copy, or fetched via ssh."""
+    if not instance.get("PublicIpAddress"):
+        return None
+    path = endpoint_file(instance["InstanceId"])
+    if path.exists() and path.stat().st_size:
+        return path.read_bytes()
+    pem = key_path(instance.get("KeyName", ""))
+    if not pem.exists():
+        return None
+    config = fetch_config(ssh_command(pem, args.user, instance["PublicIpAddress"]))
+    if config:
+        save_endpoint_config(instance["InstanceId"], config)
+    return config
+
+
+def ensure_endpoint(args):
+    """Reuse a running endpoint in the region or create one. Returns its public ip."""
+    session = new_session(args.region)
+    check_aws(session)
+    endpoints, errors = find_endpoints(session)
+    args.region = args.region or load_state().get("region") or (endpoints[0][0] if endpoints else None)
+    if not args.region:
+        die("Which region? For example: autovpn up -r eu-north-1 (remembered for next time)")
+    if args.region in errors:
+        die(f"Can't query {args.region}: {errors[args.region]}")
+
+    chosen = None
+    for region, i in endpoints:
+        if region == args.region and (config := reusable_config(args, i)):
+            chosen, ip = i["InstanceId"], i["PublicIpAddress"]
+            say(f"Reusing endpoint {chosen} in {region} at {ip}")
+            break
+    warn_other_endpoints([(r, i) for r, i in endpoints if i["InstanceId"] != chosen])
+    if not chosen:
+        session = new_session(args.region)
+        _, ip, config = create_endpoint(args, session, session.client("ec2"))
+
+    save_state(region=args.region)
+    DOCKER_CONFIG.parent.mkdir(exist_ok=True)
+    if not DOCKER_CONFIG.exists() or DOCKER_CONFIG.read_bytes() != config:
+        DOCKER_CONFIG.write_bytes(config)   # newer than the container -> recreate
+    return ip
+
+
+def wait_for_docker(timeout=90):
+    deadline = time.monotonic() + timeout
+    while not docker_running():
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(2)
+    return True
+
+
+def compose_up(vpn):
+    mode, _, started = stack_info()
+    stale = mode and (mode != ("vpn" if vpn else "home")
+                      or vpn and DOCKER_CONFIG.stat().st_mtime > started)
+    running = compose("ps", "--services", profiles=["bitmagnet"], capture_output=True, text=True).stdout.split()
+    profiles = ["bitmagnet"] if "bitmagnet" in running else []
+    say("Starting the stack..." if not stale else "Mode or endpoint changed, recreating the stack...", RESET)
+    return compose("up", "-d", *(["--force-recreate"] if stale else []), vpn=vpn, profiles=profiles).returncode == 0
+
+
+def start_stack(vpn):
+    if compose_up(vpn):
+        return
+    # Docker itself went away (e.g. OrbStack updating itself) rather than a container failing: retry once
+    if not docker_running() or stack_info()[0] is None:
+        say("Lost the connection to Docker, waiting for it to come back...", YELLOW)
+        if wait_for_docker() and compose_up(vpn):
+            return
+    compose("logs", "--tail", "20", "check-download-dir", "gluetun", vpn=vpn)
+    abort_stack("The stack did not start.", vpn)
+
+
+def abort_stack(reason, vpn):
+    stopped = compose("--profile", "*", "down").returncode == 0
+    result = "The stack was stopped." if stopped else "Stopping the stack failed too, is Docker running?"
+    hint = ("\nThe EC2 endpoint is still running and costs money. Retry with: autovpn up (reuses it), "
+            "or terminate it with: autovpn down") if vpn else ""
+    die(f"{reason} {result}{hint}")
+
+
+def show_mode(mode, ip):
+    if mode == "home":
+        say(f"⚠ HOME IP: no VPN, torrents use your own address ({ip or 'unknown'})", RED)
+    else:
+        say(f"VPN: exit IP {ip or 'unknown'}")
+
+
+def up(args):
+    vpn = not args.no_vpn
+    check_docker()
+    if vpn:
+        expected = ensure_endpoint(args)
+    elif load_state().get("mode") == "vpn":   # switching: a forgotten endpoint would keep billing
+        try:
+            warn_other_endpoints(find_endpoints(new_session())[0])
+        except (BotoCoreError, ClientError) as e:
+            say(f"Could not check for running EC2 endpoints: {e}", YELLOW)
+
+    start_stack(vpn)
+    ip = exit_ip(attempts=5)
+    if vpn and ip != expected:
+        abort_stack(f"Exit IP is {ip or 'unknown'}, expected {expected}.", vpn)
+    save_state(mode="vpn" if vpn else "home")
+
+    show_mode("vpn" if vpn else "home", ip)
+    for name, url in URLS.items():
+        print(f"{name}: {url}")
+    if not args.no_open and not os.environ.get("SSH_CONNECTION"):
+        webbrowser.open(URLS["Prowlarr (search)"])
+
+
+def down(args):
+    failed = False
+    if docker_running():
+        failed = compose("--profile", "*", "down").returncode != 0
+    else:
+        say("Docker is not running, skipping the stack.", YELLOW)
+
+    try:
+        session = new_session()
+        endpoints, errors = find_endpoints(session)
+    except (NoCredentialsError, ProfileNotFound) as e:
+        say(f"Skipping EC2: {e}", YELLOW)
+        endpoints, errors = [], {}
+    else:
+        if not endpoints and not errors:
+            say("No EC2 endpoints running.")
+    for region, i in endpoints:
+        try:
+            terminate_ids(session.client("ec2", region_name=region), [i["InstanceId"]])
+            say(f"{i['InstanceId']} in {region} terminated.")
+        except (BotoCoreError, ClientError) as e:
+            errors[region] = e
+    for region, e in errors.items():
+        say(f"{region}: {e}", RED)
+    if errors:
+        die("Some regions failed, endpoints there may still be running and cost money.")
+    if failed:
+        die("docker compose down failed.")
+
+
+def describe_cost(instance, now):
+    hours = (now - instance["LaunchTime"]).total_seconds() / 3600
+    text = f"up {int(hours)}h{int(hours * 60 % 60):02d}m"
+    if rate := HOURLY_USD.get(instance["InstanceType"]):
+        text += f", ~${hours * (rate + IPV4_HOURLY_USD):.2f} so far + traffic"
+    return text
+
+
+def overview(args):
+    if not docker_running():
+        say("Stack: Docker is not running", YELLOW)
+    else:
+        mode, running, _ = stack_info()
+        if running:
+            show_mode(mode, exit_ip())
+            for name, url in URLS.items():
+                print(f"{name}: {url}")
+        else:
+            say("Stack: stopped", YELLOW)
+
+    try:
+        endpoints, errors = find_endpoints(new_session())
+    except (BotoCoreError, ClientError) as e:
+        return say(f"EC2: can't check ({e})", YELLOW)
+    if not endpoints and not errors:
+        print("EC2: no endpoints running")
+    now = datetime.now(timezone.utc)
+    for region, i in endpoints:
+        print(f"EC2: {i['InstanceId']} {i['InstanceType']} {region} {i.get('PublicIpAddress', '-')} {describe_cost(i, now)}")
+    for region, e in errors.items():
+        say(f"EC2: can't check {region} ({e})", YELLOW)
+
+
+def add_create_options(p):
+    p.add_argument("-k", dest="keyname", help="keypair name (default: <region>_vpnkey)")
+    p.add_argument("-i", dest="instance_type", default="t4g.micro", help="instance type (default: t4g.micro)")
+    p.add_argument("-a", dest="ami", help="custom AMI (default: latest Ubuntu 24.04)")
+    p.add_argument("-u", dest="user", default="ubuntu", help="ssh user (default: ubuntu)")
+    p.add_argument("-p", dest="port", type=int, default=1194, help="OpenVPN UDP port (default: 1194)")
+    p.add_argument("-d", dest="dns", default="1.1.1.1 9.9.9.9", help="DNS servers pushed to clients")
+    p.add_argument("-m", dest="multi", action="store_true", help="allow multiple connections with same config")
+    p.add_argument("-y", dest="yes", action="store_true", help="skip confirmations")
+
+
 def main():
+    if len(sys.argv) > 1 and sys.argv[1].startswith("-") and sys.argv[1] not in ("-h", "--help"):
+        return endpoint_main()
+    p = argparse.ArgumentParser(prog="autovpn", description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = p.add_subparsers(dest="command", required=True, metavar="{up,down,status}")
+    c = commands.add_parser("up", help="start endpoint and stack")
+    c.set_defaults(run=up)
+    c.add_argument("--no-vpn", action="store_true", help="run without EC2, all traffic uses your HOME IP")
+    c.add_argument("--no-open", action="store_true", help="don't open Prowlarr in the browser")
+    c.add_argument("-r", dest="region", help="AWS region (default: last used)")
+    add_create_options(c.add_argument_group("options for a new endpoint (ignored when one is reused)"))
+    commands.add_parser("down", help="stop the stack, terminate endpoints in all regions").set_defaults(run=down)
+    commands.add_parser("status", help="show mode, exit IP, endpoints and cost").set_defaults(run=overview)
+    args = p.parse_args()
+    args.run(args)
+
+
+def endpoint_main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     action = p.add_mutually_exclusive_group(required=True)
     action.add_argument("-C", dest="action", action="store_const", const="create", help="create VPN endpoint")
@@ -202,18 +598,11 @@ def main():
     action.add_argument("-G", dest="action", action="store_const", const="keygen", help="generate keypair")
     action.add_argument("-D", dest="action", action="store_const", const="delkey", help="delete keypair (-k)")
     p.add_argument("-r", dest="region", required=True, help="AWS region, e.g. us-east-1")
-    p.add_argument("-k", dest="keyname", help="keypair name (default: <region>_vpnkey)")
-    p.add_argument("-i", dest="instance_type", default="t4g.micro", help="instance type (default: t4g.micro)")
-    p.add_argument("-a", dest="ami", help="custom AMI (default: latest Ubuntu 24.04)")
-    p.add_argument("-u", dest="user", default="ubuntu", help="ssh user (default: ubuntu)")
-    p.add_argument("-p", dest="port", type=int, default=1194, help="OpenVPN UDP port (default: 1194)")
-    p.add_argument("-d", dest="dns", default="1.1.1.1 9.9.9.9", help="DNS servers pushed to clients")
-    p.add_argument("-m", dest="multi", action="store_true", help="allow multiple connections with same config")
+    add_create_options(p)
     p.add_argument("-z", dest="instance_id", help="instance id to terminate, or 'all'")
-    p.add_argument("-y", dest="yes", action="store_true", help="skip confirmations")
     args = p.parse_args()
 
-    session = boto3.Session(region_name=args.region, profile_name=os.environ.get("AWS_PROFILE"))
+    session = new_session(args.region)
     ec2 = session.client("ec2")
     match args.action:
         case "create":
@@ -235,7 +624,8 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except ClientError as e:
+    except (BotoCoreError, ClientError) as e:
         die(str(e))
     except KeyboardInterrupt:
+        say("\nInterrupted. Check for running endpoints with: autovpn status", YELLOW)
         sys.exit(130)

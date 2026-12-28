@@ -24,39 +24,25 @@ aws_secret_access_key = ...
 
 ## How to use
 
-A typical download session:
+```fish
+./autovpn up -r eu-north-1   # EC2 endpoint + stack, opens Prowlarr (region is remembered)
+./autovpn up --no-vpn        # same stack without EC2: everything uses your HOME IP
+./autovpn status             # mode, exit IP, endpoints, approx. cost, URLs
+./autovpn down               # stop the stack, terminate endpoints in ALL regions (no prompt)
+```
 
-1. **Start the VPN endpoint** (pick any region; the exit IP will be from there):
+Search in Prowlarr (<http://localhost:9696>); the download icon on a result sends it to qBittorrent.
+Or add a `.torrent`/magnet directly at <http://localhost:8080>. Finished files land in
+`/Volumes/T7/qbittorrent/completed`.
 
-   ```fish
-   ./autovpn -C -r eu-north-1
-   ```
+EC2 bills per hour, so run `down` when done. `up`:
 
-2. **Start the stack** – gluetun connects to the endpoint from step 1, the rest starts once the tunnel is healthy:
+* checks Docker, the download drive and AWS credentials before anything costs money
+* reuses a running endpoint in the region, else creates one (~1 min); if setup fails it offers to terminate it
+* recreates the containers when the mode or endpoint changed
+* compares the exit IP with the EC2 IP and stops the stack if they differ
 
-   ```fish
-   docker compose up -d
-   ```
-
-3. **Check that traffic leaves via EC2** – this must print the EC2 IP, not your home IP:
-
-   ```fish
-   docker compose exec qbittorrent curl -s ifconfig.me
-   ```
-
-4. **Search** – open <http://localhost:9696>, *Search*, then the download icon on a result sends it
-   to qBittorrent. Or add a `.torrent`/magnet directly at <http://localhost:8080>.
-   Finished files land in `/Volumes/T7/qbittorrent/completed`.
-
-5. **Clean up** – EC2 bills per hour, so terminate when done:
-
-   ```fish
-   docker compose down
-   ./autovpn -T -r eu-north-1 -z all
-   ```
-
-Each `-C` creates a fresh endpoint and overwrites `custom/default.ovpn`; after switching
-endpoints run `docker compose restart`, then repeat step 3.
+Plain `up` always uses the VPN, whatever ran before.
 
 Credentials and `*.pem` files are secrets: never commit them (see [Moving to another Mac](#moving-to-another-mac)).
 
@@ -121,16 +107,14 @@ This needs MagicDNS and HTTPS certificates enabled in the Tailscale admin consol
 
 ### Without the EC2 VPN (optional)
 
-`novpn.yml` replaces gluetun with a plain container, so the stack runs without EC2 and
-**all traffic, including torrents, uses your home IP**:
+`./autovpn up --no-vpn` runs the stack without EC2 and AWS credentials;
+**all traffic, including torrents, uses your home IP**. Go back with `./autovpn up`.
+
+It adds `novpn.yml`, which replaces gluetun with a plain container. By hand:
 
 ```fish
-docker compose -f docker-compose.yml -f novpn.yml up -d
+docker compose -f docker-compose.yml -f novpn.yml up -d --force-recreate
 ```
-
-Every later `docker compose` command needs the same `-f` flags. To make it the default, put
-`COMPOSE_FILE=docker-compose.yml:novpn.yml` in `.env` (gitignored); delete that line to go back to the VPN.
-Switching modes needs `docker compose up -d --force-recreate`.
 
 ### bitmagnet (optional)
 
@@ -144,19 +128,22 @@ In Prowlarr add it as *Generic Torznab*, URL `http://localhost:3333/torznab`.
 It needs to run for days to build a useful index and its crawl traffic goes through EC2
 (egress costs), so stop it with `docker compose --profile bitmagnet stop bitmagnet postgres`.
 
-## Usage
+## Endpoint only
+
+The original flags still work, e.g. to use the endpoint with another OpenVPN client:
 
 ```fish
 ./autovpn -C -r us-east-1          # create endpoint (keypair us-east-1_vpnkey.pem auto-created)
-docker compose up -d               # stack via VPN -> Prowlarr :9696, qBittorrent :8080
 ./autovpn -S -r us-east-1          # list running endpoints
 ./autovpn -T -r us-east-1 -z all   # terminate when done (stop paying)
-docker compose down
 ```
 
 `-C` writes `<region>_aws_vpn.ovpn` and `custom/default.ovpn` (used by gluetun).
+
+## Downloads folder
+
 Downloads go to `/Volumes/T7/qbittorrent`; startup aborts if T7 is not mounted.
-Override with `DOWNLOAD_DIR=/path docker compose up -d`.
+Override with `DOWNLOAD_DIR=/path ./autovpn up`, or put `DOWNLOAD_DIR=/path` in `.env`.
 OrbStack needs *Removable Volumes* access (System Settings → Privacy & Security → Files & Folders).
 
 Verify the exit IP (gluetun also logs it):
@@ -167,10 +154,12 @@ docker compose logs gluetun | grep "Public IP"
 
 ## Options
 
+`up` takes `-r`, `-k`, `-i`, `-a`, `-u`, `-p`, `-d`, `-m`, `-y`, plus `--no-vpn` and `--no-open`.
+
 ```
 -C | -S | -T | -G | -D   create | status | terminate | generate key | delete key
--r REGION                required, any AWS region
--k KEYNAME               keypair (default <region>_vpnkey, expects ./<keyname>.pem)
+-r REGION                any AWS region (required; optional for `up`)
+-k KEYNAME               keypair (default <region>_vpnkey, expects <keyname>.pem next to the script)
 -i TYPE                  instance type (default t4g.micro; AMI arch is detected)
 -a AMI                   custom AMI (default: latest Ubuntu 24.04 from Canonical)
 -u USER                  ssh user (default ubuntu)
@@ -185,3 +174,9 @@ docker compose logs gluetun | grep "Public IP"
 
 Install `uv` and OrbStack (see [Requirements](#requirements)), clone the repo, then copy `~/.aws/credentials` and the `*.pem` files (gitignored), or just let `-C` create new keys
 (delete a key whose `.pem` is lost with `./autovpn -D -r <region> -k <region>_vpnkey`).
+
+## Tests
+
+```fish
+uv run --with pytest --with boto3 pytest   # AWS and Docker are faked
+```

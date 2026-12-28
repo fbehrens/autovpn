@@ -9,3 +9,7 @@ regions
 *.bak
 config/
 .env
+endpoints/
+.state.json
+__pycache__/
+.pytest_cache/
